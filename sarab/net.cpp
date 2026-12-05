@@ -305,15 +305,21 @@ static void pairLoop() {
   http.useHTTP10(true);
   if (!http.begin(client, url)) return;
   int code = http.GET();
+  uint32_t getDone = millis();
 
   String found;
   if (code == 200) {
+    // Same as askLLM: the body can arrive after the headers.
+    NetworkClient& stream = http.getStream();
+    while (stream.available() <= 0 && millis() - getDone < TG_TIMEOUT_MS) delay(20);
+    stream.setTimeout(TG_TIMEOUT_MS);
+
     JsonDocument filter;
     filter["result"][0]["update_id"] = true;      // needed to advance the offset
     filter["result"][0]["message"]["chat"]["id"] = true;
     filter["result"][0]["message"]["text"] = true;
     JsonDocument resp;
-    DeserializationError err = deserializeJson(resp, http.getStream(),
+    DeserializationError err = deserializeJson(resp, stream,
                                                DeserializationOption::Filter(filter));
     if (err) {
       logEvent(String("pair: json error ") + err.c_str());
