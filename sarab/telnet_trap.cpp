@@ -21,6 +21,7 @@ constexpr size_t kMaxReadPerLoop = 512;
 constexpr size_t kMaxReport = 3000;
 constexpr uint32_t kConnectCooldownMs = 300000;
 constexpr uint32_t kRepeatAlertMs = 300000;
+constexpr uint32_t kReportCooldownMs = 30UL * 60 * 1000;  // internet IPs: one report per 30 min
 constexpr uint8_t kAcceptOnTry = 3;
 constexpr unsigned kMaxCredField = 64;
 constexpr unsigned kMaxAlertCmd = 200;
@@ -61,6 +62,7 @@ struct Session {
   String creds;
   String commands;
   bool commandsTruncated = false;
+  uint16_t realCommands = 0;  // commands other than exit/logout/quit/empty
   FakeShell shell;
   String out;  // pending output, flushed once per loop
   uint8_t proxyBuf[kMaxProxyLine];  // raw bytes seen while waiting for a PROXY header
@@ -123,6 +125,17 @@ void appendShellOutput(const std::string& text) {
     prev = c;
   }
   if (!text.empty() && text.back() != '\n') s.out += "\r\n";
+}
+
+// RFC 1918 + loopback (IPv4, or IPv4-mapped IPv6). Anything else counts as internet.
+bool isPrivateIp(const String& ip) {
+  const char* p = ip.c_str();
+  if (strncmp(p, "::ffff:", 7) == 0) p += 7;
+  unsigned a, b, c, d;
+  char extra;
+  if (sscanf(p, "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4) return false;
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  return a == 10 || a == 127 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
 }
 
 String trimmed(const String& v) {
@@ -188,7 +201,17 @@ void endSession() {
   } else {
     logEvent("[telnet] " + s.ip + " session closed (" + String(s.commandCount) + " cmds)");
   }
-  if (s.gotInput) queueReport(buildReport());
+  if (s.gotInput) {
+    // LAN sources always report (an infected office PC must never be throttled).
+    // Internet sources need a real command and get at most one report per IP per 30 min;
+    // the command check comes first so login-only sessions don't use up the cooldown slot.
+    if (isPrivateIp(s.ip) ||
+        (s.realCommands > 0 && cooldownOK("rep:" + s.ip, kReportCooldownMs))) {
+      queueReport(buildReport());
+    } else {
+      logEvent("[telnet] " + s.ip + " report skipped (throttled)");
+    }
+  }
   s.open = false;
   s.shell = FakeShell();
   s.line = "";
@@ -218,6 +241,7 @@ void startSession(WiFiClient& c) {
   s.creds = "";
   s.commands = "";
   s.commandsTruncated = false;
+  s.realCommands = 0;
   s.shell = FakeShell();
   s.out = "";
   s.proxyLen = 0;
@@ -302,6 +326,7 @@ void handleCommand(const String& raw) {
     s.ending = true;
     return;
   }
+  if (cmd != "quit") s.realCommands++;  // drives report throttling only
 
   std::string cmdStd = toStd(cmd);
   if (isHighRisk(cmdStd)) {
