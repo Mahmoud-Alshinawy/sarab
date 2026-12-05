@@ -1,0 +1,9 @@
+# Sarab autoblock allowlist: these addresses are NEVER blocked.
+# One IP or CIDR per line (IPv4 or IPv6). "#" starts a comment.
+# Add your home/office public IP here BEFORE you test with "telnet <server public IP>".
+# After editing, re-run:  sudo ./install-autoblock.sh
+#
+# Examples:
+# 203.0.113.7
+# 198.51.100.0/24
+# 2001:db8::/32
