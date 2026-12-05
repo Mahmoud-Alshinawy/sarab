@@ -229,6 +229,17 @@ static uint8_t  alertFails  = 0;
 static uint8_t  reportFails = 0;
 static String   pendingReport;      // finished report text whose Telegram send failed
 
+// Reports wait for a Telnet session to end, but at most this long per report:
+// with real bots sessions are near-continuous and reports would never send.
+static const uint32_t REPORT_MAX_WAIT_MS = 30000;
+static bool     reportWaiting = false;
+static uint32_t reportWaitStart = 0;
+
+static void reportFinished() {
+  pendingReport = String();
+  reportWaiting = false;
+}
+
 // Records a failed send; returns true when the job should be dropped.
 static bool sendFailed(uint8_t& fails) {
   nextTryMs = millis() + SEND_RETRY_MS;
@@ -250,9 +261,15 @@ static void processOneJob() {
     }
     return;
   }
-  if (telnetActive()) return;                     // reports wait for the session to end
+  if (pendingReport.length() == 0 && reports.empty()) return;
 
-  if (pendingReport.length() == 0 && !reports.empty()) {
+  if (telnetActive()) {                           // wait for the session to end...
+    if (!reportWaiting) { reportWaiting = true; reportWaitStart = millis(); }
+    if (millis() - reportWaitStart < REPORT_MAX_WAIT_MS) return;
+    // ...but not forever: send anyway after 30 s.
+  }
+
+  if (pendingReport.length() == 0) {
     String log = reports.pop();
     String report = askLLM(log);
     if (report.length() == 0) {
@@ -263,13 +280,11 @@ static void processOneJob() {
     log = String();
     pendingReport = "📋 تقرير الجلسة\n\n" + report;
   }
-  if (pendingReport.length() == 0) return;
-
   if (sendTelegram(pendingReport)) {
-    pendingReport = String();
+    reportFinished();
     reportFails = 0;
   } else if (sendFailed(reportFails)) {
-    pendingReport = String();
+    reportFinished();
     logEvent("report dropped after 3 tries");
   }
 }
