@@ -1,0 +1,19 @@
+[Unit]
+Description=Sarab tripwire: block IPs that touch the honeypot port (tcp/23)
+Documentation=file:///usr/local/sbin/sarab-autoblock
+DefaultDependencies=no
+Wants=network-pre.target systemd-modules-load.service local-fs.target
+After=systemd-modules-load.service local-fs.target
+Before=network-pre.target haproxy.service tailscaled.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/sarab-autoblock apply
+ExecReload=/usr/local/sbin/sarab-autoblock apply
+# On shutdown only save the blocked IPs; the rules stay until reboot clears them.
+ExecStop=/usr/local/sbin/sarab-autoblock save
+
+[Install]
+WantedBy=multi-user.target

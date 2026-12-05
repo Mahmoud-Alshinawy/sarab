@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# sarab-autoblock: the rule engine behind install-autoblock.sh.
+# Installed to /usr/local/sbin/sarab-autoblock and run by sarab-autoblock.service.
+#
+#   sarab-autoblock apply  [--dry-run]   create sets + rules (idempotent)
+#   sarab-autoblock save   [--dry-run]   save blocked IPs to disk (keeps them across reboot)
+#   sarab-autoblock remove [--dry-run]   delete rules and sets
+#
+# Settings come from /etc/sarab/autoblock.conf (written by the installer) and can be
+# overridden by env vars: AUTOBLOCK_IFACE, AUTOBLOCK_IPV6 (yes|no), AUTOBLOCK_ALLOWLIST.
+#
+# Layout (per address family), everything lives in chain SARAB_AUTOBLOCK:
+#   INPUT 1: -i <public iface> -j SARAB_AUTOBLOCK
+#   SARAB_AUTOBLOCK:
+#     1. ctstate ESTABLISHED,RELATED -> ACCEPT   (running SSH sessions survive)
+#     2. src in sarab_allow          -> RETURN   (allowlist: never blocked)
+#     3. tcp dport 23                -> SET add src to sarab_block (timer refreshed)
+#     4. tcp dport 23                -> RETURN   (honeypot port stays open)
+#     5. src in sarab_block          -> DROP     (every other port)
+# tailscale0 and lo never jump to the chain, so they are never affected.
+set -euo pipefail
+
+CHAIN=SARAB_AUTOBLOCK
+TRAP_PORT=23
+TIMEOUT=86400
+CONF=/etc/sarab/autoblock.conf
+STATE_DIR=/var/lib/sarab-autoblock
+
+DRY_RUN=0
+CMD=${1:-}
+shift || true
+for a in "$@"; do
+  case "$a" in
+    --dry-run) DRY_RUN=1 ;;
+    *) echo "unknown option: $a" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -r $CONF ]]; then
+  # shellcheck source=/dev/null
+  . "$CONF"
+fi
+IFACE=${AUTOBLOCK_IFACE:-${IFACE:-}}
+IPV6=${AUTOBLOCK_IPV6:-${IPV6:-no}}
+ALLOWLIST=${AUTOBLOCK_ALLOWLIST:-${ALLOWLIST:-/etc/sarab/allowlist.txt}}
+
+run() {
+  if (( DRY_RUN )); then
+    printf '+ %s\n' "$*"
+  else
+    "$@"
+  fi
+}
+
+# fam: 4 or 6 -> sets the per-family names
+fam_vars() {
+  if [[ $1 == 4 ]]; then
+    IPT=iptables; BLOCK=sarab_block; ALLOW=sarab_allow; FAMILY=inet
+  else
+    IPT=ip6tables; BLOCK=sarab_block6; ALLOW=sarab_allow6; FAMILY=inet6
+  fi
+}
+
+families() {
+  echo 4
+  if [[ $IPV6 == yes ]]; then echo 6; fi
+}
+
+# Delete every INPUT jump to our chain (whatever interface it was made for).
+remove_jumps() {
+  local line
+  if (( DRY_RUN )) || ! command -v "$IPT" >/dev/null; then
+    printf '+ (delete every "-j %s" rule from %s INPUT)\n' "$CHAIN" "$IPT"
+    return 0
+  fi
+  while read -r line; do
+    [[ -n $line ]] || continue
+    # shellcheck disable=SC2086  # line is an iptables rule spec, split on purpose
+    $IPT -w ${line/#-A/-D}
+  done < <($IPT -w -S INPUT 2>/dev/null | grep -- "-j $CHAIN\$" || true)
+}
+
+load_allowlist() {
+  local entry
+  run ipset flush "$ALLOW"
+  [[ -r $ALLOWLIST ]] || { echo "note: allowlist $ALLOWLIST not found, skipping"; return 0; }
+  while read -r entry; do
+    entry=${entry%%#*}
+    entry=${entry//[[:space:]]/}
+    [[ -n $entry ]] || continue
+    if [[ $entry == *:* ]]; then
+      [[ $FAMILY == inet6 ]] || continue
+    else
+      [[ $FAMILY == inet ]] || continue
+    fi
+    run ipset add "$ALLOW" "$entry" -exist
+    # if it was already blocked, unblock it now
+    run ipset del "$BLOCK" "${entry%/*}" -exist
+  done < "$ALLOWLIST"
+}
+
+apply_family() {
+  fam_vars "$1"
+  run ipset create "$BLOCK" hash:ip family "$FAMILY" timeout "$TIMEOUT" -exist
+  run ipset create "$ALLOW" hash:net family "$FAMILY" -exist
+  if [[ -r $STATE_DIR/$BLOCK.save ]]; then
+    # blocks saved at last shutdown (remaining timeouts are kept)
+    if (( DRY_RUN )); then
+      echo "+ ipset restore -exist < $STATE_DIR/$BLOCK.save"
+    else
+      ipset restore -exist < "$STATE_DIR/$BLOCK.save" || echo "warning: could not restore saved $BLOCK entries" >&2
+    fi
+  fi
+  load_allowlist
+
+  if (( DRY_RUN )); then
+    echo "+ $IPT -w -N $CHAIN   (if missing)"
+  else
+    $IPT -w -N "$CHAIN" 2>/dev/null || true
+  fi
+  run "$IPT" -w -F "$CHAIN"
+  run "$IPT" -w -A "$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  run "$IPT" -w -A "$CHAIN" -m set --match-set "$ALLOW" src -j RETURN
+  run "$IPT" -w -A "$CHAIN" -p tcp --dport "$TRAP_PORT" -j SET --add-set "$BLOCK" src --exist --timeout "$TIMEOUT"
+  run "$IPT" -w -A "$CHAIN" -p tcp --dport "$TRAP_PORT" -j RETURN
+  run "$IPT" -w -A "$CHAIN" -m set --match-set "$BLOCK" src -j DROP
+
+  remove_jumps
+  run "$IPT" -w -I INPUT 1 -i "$IFACE" -j "$CHAIN"
+}
+
+remove_family() {
+  fam_vars "$1"
+  command -v "$IPT" >/dev/null || (( DRY_RUN )) || return 0
+  remove_jumps
+  if (( DRY_RUN )); then
+    echo "+ $IPT -w -F $CHAIN; $IPT -w -X $CHAIN   (if present)"
+  else
+    $IPT -w -F "$CHAIN" 2>/dev/null || true
+    $IPT -w -X "$CHAIN" 2>/dev/null || true
+  fi
+  if (( DRY_RUN )); then
+    echo "+ ipset destroy $BLOCK; ipset destroy $ALLOW   (if present)"
+  elif command -v ipset >/dev/null; then
+    ipset destroy "$BLOCK" 2>/dev/null || true
+    ipset destroy "$ALLOW" 2>/dev/null || true
+  fi
+}
+
+save_family() {
+  fam_vars "$1"
+  if (( DRY_RUN )); then
+    echo "+ ipset save $BLOCK > $STATE_DIR/$BLOCK.save"
+    return 0
+  fi
+  ipset list -n "$BLOCK" >/dev/null 2>&1 || return 0
+  mkdir -p "$STATE_DIR"
+  ipset save "$BLOCK" > "$STATE_DIR/$BLOCK.save.tmp"
+  mv -f "$STATE_DIR/$BLOCK.save.tmp" "$STATE_DIR/$BLOCK.save"
+}
+
+case "$CMD" in
+  apply)
+    if [[ -z $IFACE || $IFACE == tailscale0 || $IFACE == lo ]]; then
+      echo "error: refusing to use interface '${IFACE}'. Set AUTOBLOCK_IFACE to the public interface." >&2
+      exit 1
+    fi
+    for f in $(families); do apply_family "$f"; done
+    echo "sarab-autoblock: rules active on $IFACE (IPv6: $IPV6)"
+    ;;
+  save)
+    for f in $(families); do save_family "$f"; done
+    ;;
+  remove)
+    # always try both families, in case IPv6 was enabled earlier
+    IPV6=yes
+    for f in $(families); do remove_family "$f"; done
+    echo "sarab-autoblock: rules and sets removed"
+    ;;
+  *)
+    echo "usage: $0 {apply|save|remove} [--dry-run]" >&2
+    exit 2
+    ;;
+esac
