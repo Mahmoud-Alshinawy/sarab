@@ -294,7 +294,7 @@ static void pairLoop() {
   lastPairPoll = now;
   if (pairCode.length() == 0) return;
 
-  String url = "https://api.telegram.org/bot" TG_TOKEN "/getUpdates?timeout=0&limit=20";
+  String url = "https://api.telegram.org/bot" TG_TOKEN "/getUpdates?timeout=0&limit=5";
   if (updateOffset) url += "&offset=" + i64str(updateOffset);
 
   WiFiClientSecure client;
@@ -305,24 +305,23 @@ static void pairLoop() {
   http.useHTTP10(true);
   if (!http.begin(client, url)) return;
   int code = http.GET();
-  uint32_t getDone = millis();
 
   String found;
   if (code == 200) {
-    // Same as askLLM: the body can arrive after the headers.
-    NetworkClient& stream = http.getStream();
-    while (stream.available() <= 0 && millis() - getDone < TG_TIMEOUT_MS) delay(20);
-    stream.setTimeout(TG_TIMEOUT_MS);
-
+    // Same as askLLM: read the whole body first, then parse (limit=5 keeps it small).
+    String body = http.getString();
     JsonDocument filter;
     filter["result"][0]["update_id"] = true;      // needed to advance the offset
     filter["result"][0]["message"]["chat"]["id"] = true;
     filter["result"][0]["message"]["text"] = true;
     JsonDocument resp;
-    DeserializationError err = deserializeJson(resp, stream,
-                                               DeserializationOption::Filter(filter));
+    DeserializationError err = deserializeJson(resp, body, DeserializationOption::Filter(filter));
     if (err) {
-      logEvent(String("pair: json error ") + err.c_str());
+      String head = body.substring(0, 80);
+      for (size_t i = 0; i < head.length(); i++)
+        if ((uint8_t)head[i] < 0x20 || head[i] == 0x7F) head[i] = '?';
+      logEvent(String("pair: json error ") + err.c_str() + ", body " + String(body.length()) +
+               " bytes, starts: " + head);
     } else {
       const String want = "/start " + pairCode;
       for (JsonObjectConst u : resp["result"].as<JsonArrayConst>()) {
