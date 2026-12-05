@@ -203,15 +203,23 @@ static String askLLM(const String& sessionLog) {
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", "Bearer " LLM_KEY);
   int code = http.POST(body);
+  uint32_t postDone = millis();
   body = String();
   logEvent("llm: HTTP " + String(code));
 
   String result;
   if (code == 200) {
+    // Some providers (e.g. OpenRouter) send headers at once and the body seconds
+    // later: wait for the first body byte, up to LLM_TIMEOUT_MS after POST.
+    NetworkClient& stream = http.getStream();
+    while (stream.available() <= 0 && millis() - postDone < LLM_TIMEOUT_MS) delay(20);
+    // Stream::setTimeout takes milliseconds on this core; covers mid-body pauses.
+    stream.setTimeout(LLM_TIMEOUT_MS);
+
     JsonDocument filter;
     filter["choices"][0]["message"]["content"] = true;
     JsonDocument resp;
-    DeserializationError err = deserializeJson(resp, http.getStream(),
+    DeserializationError err = deserializeJson(resp, stream,
                                                DeserializationOption::Filter(filter));
     if (err) logEvent(String("llm: json error ") + err.c_str());
     else result = resp["choices"][0]["message"]["content"] | "";
