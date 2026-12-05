@@ -215,26 +215,29 @@ static String askLLM(const String& sessionLog) {
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", "Bearer " LLM_KEY);
   int code = http.POST(body);
-  uint32_t postDone = millis();
   body = String();
   logEvent("llm: HTTP " + String(code));
 
   String result;
   if (code == 200) {
-    // Some providers (e.g. OpenRouter) send headers at once and the body seconds
-    // later: wait for the first body byte, up to LLM_TIMEOUT_MS after POST.
-    NetworkClient& stream = http.getStream();
-    while (stream.available() <= 0 && millis() - postDone < LLM_TIMEOUT_MS) delay(20);
-    // Stream::setTimeout takes milliseconds on this core; covers mid-body pauses.
-    stream.setTimeout(LLM_TIMEOUT_MS);
-
+    // Read the whole body (~2 KB) first: OpenRouter may send keep-alive whitespace
+    // and the JSON seconds later, which broke parsing straight from the stream.
+    // HTTP/1.0 (useHTTP10 above) means no chunked encoding to undo.
+    String resp = http.getString();
     JsonDocument filter;
     filter["choices"][0]["message"]["content"] = true;
-    JsonDocument resp;
-    DeserializationError err = deserializeJson(resp, stream,
-                                               DeserializationOption::Filter(filter));
-    if (err) logEvent(String("llm: json error ") + err.c_str());
-    else result = resp["choices"][0]["message"]["content"] | "";
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, resp, DeserializationOption::Filter(filter));
+    if (err) {
+      String head = resp.substring(0, 80);
+      for (size_t i = 0; i < head.length(); i++)
+        if ((uint8_t)head[i] < 0x20 || head[i] == 0x7F) head[i] = '?';
+      logEvent(String("llm: json error ") + err.c_str() + ", body " + String(resp.length()) +
+               " bytes, starts: " + head);
+    } else {
+      result = doc["choices"][0]["message"]["content"] | "";
+      if (result.length() == 0) logEvent("llm: empty content, body " + String(resp.length()) + " bytes");
+    }
   }
   http.end();
   return result;
@@ -292,6 +295,10 @@ static void processOneJob() {
   if (pendingReport.length() == 0) {
     String log = reports.pop();
     String report = askLLM(log);
+    if (report.length() == 0) {                   // non-200, parse error or empty: retry once
+      logEvent("llm: retrying once");
+      report = askLLM(log);
+    }
     if (report.length() == 0) {
       logEvent("llm failed, sending raw log");
       utf8Clean(log, RAW_LOG_BYTES);
