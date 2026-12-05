@@ -26,7 +26,7 @@ constexpr uint8_t IAC = 255, DONT = 254, DO = 253, WONT = 252, WILL = 251, SB = 
 constexpr uint8_t OPT_ECHO = 1, OPT_SGA = 3;
 
 const char kBanner[] =
-    "BusyBox v1.24.1 (2019-03-12 10:41:12 CST) built-in shell (ash)\r\n"
+    "BusyBox v1.19.4 (2019-03-12 10:38:51 CST) built-in shell (ash)\r\n"  // must match responder's `busybox`
     "Enter 'help' for a list of built-in commands.\r\n\r\n";
 const char kPrompt[] = "# ";
 const char kLoginPrompt[] = "ipcam login: ";
@@ -407,7 +407,11 @@ void telnetLoop() {
   }
   flush();
 
-  if (s.ending || !s.client.connected() || millis() - s.lastInputMs > kIdleMs) endSession();
+  // On disconnect, drain buffered bytes first so the last commands still reach the report.
+  if (s.ending || (!s.client.connected() && !s.client.available()) ||
+      millis() - s.lastInputMs > kIdleMs) {
+    endSession();
+  }
 }
 
 bool telnetActive() { return s.open; }
