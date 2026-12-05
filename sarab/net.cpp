@@ -109,6 +109,7 @@ struct Queue {
     count--;
     return s;
   }
+  String& front() { return items[head]; }
   bool empty() const { return count == 0; }
 };
 
@@ -220,14 +221,38 @@ static String askLLM(const String& sessionLog) {
 }
 
 // ---------- job processing ----------
+static const uint8_t  SEND_MAX_TRIES = 3;
+static const uint32_t SEND_RETRY_MS  = 5000;
+
+static uint32_t nextTryMs   = 0;    // all jobs paused until then after a failed send
+static uint8_t  alertFails  = 0;
+static uint8_t  reportFails = 0;
+static String   pendingReport;      // finished report text whose Telegram send failed
+
+// Records a failed send; returns true when the job should be dropped.
+static bool sendFailed(uint8_t& fails) {
+  nextTryMs = millis() + SEND_RETRY_MS;
+  if (++fails >= SEND_MAX_TRIES) { fails = 0; return true; }
+  return false;
+}
+
 static void processOneJob() {
   if (WiFi.status() != WL_CONNECTED) return;
+  if ((int32_t)(millis() - nextTryMs) < 0) return;  // backing off
 
   if (!alerts.empty()) {                          // alerts first, always
-    sendTelegram(alerts.pop());
+    if (sendTelegram(alerts.front())) {
+      alerts.pop();
+      alertFails = 0;
+    } else if (sendFailed(alertFails)) {
+      alerts.pop();
+      logEvent("alert dropped after 3 tries");
+    }
     return;
   }
-  if (!reports.empty() && !telnetActive()) {
+  if (telnetActive()) return;                     // reports wait for the session to end
+
+  if (pendingReport.length() == 0 && !reports.empty()) {
     String log = reports.pop();
     String report = askLLM(log);
     if (report.length() == 0) {
@@ -236,7 +261,16 @@ static void processOneJob() {
       report = "📄 السجل الخام للجلسة:\n" + log;
     }
     log = String();
-    sendTelegram("📋 تقرير الجلسة\n\n" + report);
+    pendingReport = "📋 تقرير الجلسة\n\n" + report;
+  }
+  if (pendingReport.length() == 0) return;
+
+  if (sendTelegram(pendingReport)) {
+    pendingReport = String();
+    reportFails = 0;
+  } else if (sendFailed(reportFails)) {
+    pendingReport = String();
+    logEvent("report dropped after 3 tries");
   }
 }
 
