@@ -10,7 +10,11 @@
 namespace {
 
 constexpr uint16_t kPort = 23;
-constexpr uint32_t kIdleMs = 120000;
+constexpr uint32_t kIdleMs = 45000;  // short: one silent bot must not hold the only session
+constexpr uint32_t kProxyWaitMs = 300;     // how long to wait for a HAProxy PROXY v1 header
+constexpr size_t kMaxProxyLine = 107;      // PROXY v1 max line length, incl. \r\n
+constexpr uint32_t kYellowGlobalMs = 60000;  // at most one Telnet 🟡 per minute overall
+constexpr uint32_t kDropLogMs = 10000;       // "extra client dropped" log rate
 constexpr uint16_t kMaxCommands = 80;
 constexpr size_t kMaxLine = 300;
 constexpr size_t kMaxReadPerLoop = 512;
@@ -32,7 +36,7 @@ const char kPrompt[] = "# ";
 const char kLoginPrompt[] = "ipcam login: ";
 const char kPasswordPrompt[] = "Password: ";
 
-enum class Phase { Login, Password, Shell };
+enum class Phase { Proxy, Login, Password, Shell };
 enum class Tn { Data, Iac, Opt, Sb, SbIac };  // IAC filter state
 enum class Severity { Low, Medium, High };
 
@@ -59,6 +63,8 @@ struct Session {
   bool commandsTruncated = false;
   FakeShell shell;
   String out;  // pending output, flushed once per loop
+  uint8_t proxyBuf[kMaxProxyLine];  // raw bytes seen while waiting for a PROXY header
+  size_t proxyLen = 0;
 };
 
 WiFiServer server(kPort);
@@ -70,6 +76,13 @@ uint32_t lastLoginAlertMs = 0;
 uint32_t lastRiskAlertMs = 0;
 bool loginAlertSent = false;
 bool riskAlertSent = false;
+
+// Global 🟡 limit, and rate-limited logging of dropped extra clients.
+uint32_t lastYellowMs = 0;
+bool yellowSent = false;
+uint32_t lastDropLogMs = 0;
+bool dropLogged = false;
+uint32_t droppedSinceLog = 0;
 
 bool recentlyAlerted(bool sent, uint32_t lastMs) {
   return sent && s.ip == lastAlertIp && millis() - lastMs < kRepeatAlertMs;
@@ -169,7 +182,11 @@ void endSession() {
   if (!s.open) return;
   flush();
   s.client.stop();
-  logEvent("[telnet] " + s.ip + " session closed (" + String(s.commandCount) + " cmds)");
+  if (s.phase == Phase::Proxy) {
+    logEvent("[telnet] " + s.ip + " closed before login prompt");
+  } else {
+    logEvent("[telnet] " + s.ip + " session closed (" + String(s.commandCount) + " cmds)");
+  }
   if (s.gotInput) queueReport(buildReport());
   s.open = false;
   s.shell = FakeShell();
@@ -202,10 +219,24 @@ void startSession(WiFiClient& c) {
   s.commandsTruncated = false;
   s.shell = FakeShell();
   s.out = "";
+  s.proxyLen = 0;
+  // Nothing is sent yet: first give HAProxy's PROXY header a chance (see pollProxyHeader).
+  s.phase = Phase::Proxy;
+}
 
+// The real start of a session, once s.ip is final (socket peer or PROXY source).
+void beginInteractive() {
+  s.phase = Phase::Login;
+  s.lastInputMs = millis();
   logEvent("[telnet] connect from " + s.ip);
-  if (cooldownOK("tn:" + s.ip, kConnectCooldownMs)) {  // own key: don't share the web trap's slot
+
+  // 🟡 flood control: at most one per kYellowGlobalMs overall, plus the per-IP cooldown.
+  // The global check comes first so a suppressed IP doesn't burn its cooldown slot.
+  bool globalOk = !yellowSent || millis() - lastYellowMs >= kYellowGlobalMs;
+  if (globalOk && cooldownOK("tn:" + s.ip, kConnectCooldownMs)) {  // own key: not the web trap's slot
     queueAlert("🟡 اتصال Telnet بالكاميرا الوهمية من " + s.ip);
+    lastYellowMs = millis();
+    yellowSent = true;
   }
 
   const uint8_t nego[] = {IAC, WILL, OPT_ECHO, IAC, WILL, OPT_SGA};
@@ -302,6 +333,7 @@ void handleLine() {
     case Phase::Login: handleLogin(line); break;
     case Phase::Password: handlePassword(line); break;
     case Phase::Shell: handleCommand(line); break;
+    case Phase::Proxy: break;  // never reached: no line editing before the header phase ends
   }
 }
 
@@ -365,6 +397,96 @@ void handleRawByte(uint8_t b) {
   }
 }
 
+// Feed one raw socket byte to the IAC filter, tracking whether real input arrived.
+void feedRaw(uint8_t b) {
+  bool wasData = s.tn == Tn::Data && b != IAC;
+  handleRawByte(b);
+  if (wasData) s.gotInput = true;
+}
+
+// ---- HAProxy PROXY protocol v1 ("PROXY TCP4 <src> <dst> <sport> <dport>\r\n") ----
+
+const char kProxyTag[] = "PROXY ";
+constexpr size_t kProxyTagLen = sizeof(kProxyTag) - 1;
+
+// Could the bytes so far still be the start of a "PROXY " line?
+bool proxyPrefixOk() {
+  size_t n = s.proxyLen < kProxyTagLen ? s.proxyLen : kProxyTagLen;
+  return memcmp(s.proxyBuf, kProxyTag, n) == 0;
+}
+
+bool looksLikeIp(const String& v) {
+  if (v.length() < 2 || v.length() > 45) return false;
+  for (unsigned i = 0; i < v.length(); i++) {
+    char c = v[i];
+    if (!isxdigit(static_cast<unsigned char>(c)) && c != '.' && c != ':') return false;
+  }
+  return true;
+}
+
+// proxyBuf holds a complete line ending in \r\n: take the source IP if it is TCP4/TCP6.
+void applyProxyLine() {
+  String line;
+  for (size_t i = 0; i + 2 < s.proxyLen; i++) line += static_cast<char>(s.proxyBuf[i]);
+  if (!line.startsWith("PROXY TCP4 ") && !line.startsWith("PROXY TCP6 ")) {
+    logEvent("[telnet] PROXY header without TCP4/TCP6, keeping " + s.ip);
+    return;
+  }
+  const int start = 11;  // strlen("PROXY TCP4 ")
+  int end = line.indexOf(' ', start);
+  String src = end > start ? line.substring(start, end) : String();
+  if (looksLikeIp(src)) {
+    logEvent("[telnet] PROXY " + s.ip + " -> " + src);
+    s.ip = src;
+  } else {
+    logEvent("[telnet] malformed PROXY source, keeping " + s.ip);
+  }
+}
+
+// No PROXY header: a local client. Start normally and replay anything it already sent.
+void startLocal() {
+  uint8_t pending[kMaxProxyLine];
+  size_t n = s.proxyLen;
+  memcpy(pending, s.proxyBuf, n);
+  s.proxyLen = 0;
+  beginInteractive();
+  for (size_t i = 0; i < n && !s.ending; i++) feedRaw(pending[i]);
+}
+
+// Wait up to kProxyWaitMs for a PROXY line. The header never reaches the IAC filter,
+// the line buffer or gotInput; anything else is replayed as ordinary input.
+void pollProxyHeader(size_t& budget) {
+  while (budget > 0 && s.client.available()) {
+    int c = s.client.read();
+    if (c < 0) break;
+    budget--;
+    s.proxyBuf[s.proxyLen++] = static_cast<uint8_t>(c);
+    if (!proxyPrefixOk()) {
+      startLocal();
+      return;
+    }
+    if (s.proxyLen >= 2 && s.proxyBuf[s.proxyLen - 2] == '\r' && s.proxyBuf[s.proxyLen - 1] == '\n') {
+      applyProxyLine();
+      s.proxyLen = 0;
+      beginInteractive();
+      return;
+    }
+    if (s.proxyLen >= kMaxProxyLine) {  // no \r\n within the v1 limit: drop it
+      logEvent("[telnet] oversized PROXY header, keeping " + s.ip);
+      s.proxyLen = 0;
+      beginInteractive();
+      return;
+    }
+  }
+  if (millis() - s.startMs >= kProxyWaitMs) {
+    if (s.proxyLen >= kProxyTagLen) {  // a truncated "PROXY ..." line: discard, don't replay
+      logEvent("[telnet] incomplete PROXY header, keeping " + s.ip);
+      s.proxyLen = 0;
+    }
+    startLocal();
+  }
+}
+
 WiFiClient acceptClient() {
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
   return server.accept();
@@ -383,7 +505,15 @@ void telnetSetup() {
 void telnetLoop() {
   for (WiFiClient c = acceptClient(); c; c = acceptClient()) {
     if (s.open) {
-      logEvent("[telnet] extra client " + c.remoteIP().toString() + " dropped");
+      // Rate-limited: real-world scans would otherwise flood the serial log.
+      droppedSinceLog++;
+      if (!dropLogged || millis() - lastDropLogMs >= kDropLogMs) {
+        logEvent("[telnet] dropped " + String(droppedSinceLog) + " extra client(s), last from " +
+                 c.remoteIP().toString());
+        droppedSinceLog = 0;
+        lastDropLogMs = millis();
+        dropLogged = true;
+      }
       c.stop();
     } else {
       startSession(c);
@@ -392,18 +522,16 @@ void telnetLoop() {
   if (!s.open) return;
 
   // Bounded read: a client that streams forever must not starve the rest of loop().
-  uint8_t buf[64];
   size_t budget = kMaxReadPerLoop;
-  while (!s.ending && budget > 0 && s.client.available()) {
+  if (s.phase == Phase::Proxy) pollProxyHeader(budget);
+
+  uint8_t buf[64];
+  while (s.phase != Phase::Proxy && !s.ending && budget > 0 && s.client.available()) {
     int n = s.client.read(buf, budget < sizeof(buf) ? budget : sizeof(buf));
     if (n <= 0) break;
     budget -= n;
     s.lastInputMs = millis();
-    for (int i = 0; i < n && !s.ending; i++) {
-      bool wasData = s.tn == Tn::Data && buf[i] != IAC;
-      handleRawByte(buf[i]);
-      if (wasData) s.gotInput = true;
-    }
+    for (int i = 0; i < n && !s.ending; i++) feedRaw(buf[i]);
   }
   flush();
 
