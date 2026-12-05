@@ -71,7 +71,8 @@ WiFiServer server(kPort);
 Session s;
 
 // Repeat-alert suppression for 🟠/🔴 (🟡 uses cooldownOK).
-String lastAlertIp;
+String lastLoginAlertIp;
+String lastRiskAlertIp;
 uint32_t lastLoginAlertMs = 0;
 uint32_t lastRiskAlertMs = 0;
 bool loginAlertSent = false;
@@ -84,8 +85,8 @@ uint32_t lastDropLogMs = 0;
 bool dropLogged = false;
 uint32_t droppedSinceLog = 0;
 
-bool recentlyAlerted(bool sent, uint32_t lastMs) {
-  return sent && s.ip == lastAlertIp && millis() - lastMs < kRepeatAlertMs;
+bool recentlyAlerted(bool sent, const String& lastIp, uint32_t lastMs) {
+  return sent && s.ip == lastIp && millis() - lastMs < kRepeatAlertMs;
 }
 
 std::string toStd(const String& v) { return std::string(v.c_str(), v.length()); }
@@ -264,10 +265,10 @@ void handlePassword(const String& pass) {
 
   if (!s.loginAlerted) {
     s.loginAlerted = true;
-    if (!recentlyAlerted(loginAlertSent, lastLoginAlertMs)) {
+    if (!recentlyAlerted(loginAlertSent, lastLoginAlertIp, lastLoginAlertMs)) {
       queueAlert("🟠 محاولة دخول Telnet من " + s.ip + "\nالمستخدم: " + clip(s.user, kMaxCredField) +
                  "\nكلمة المرور: " + clip(pass, kMaxCredField));
-      lastAlertIp = s.ip;
+      lastLoginAlertIp = s.ip;
       lastLoginAlertMs = millis();
       loginAlertSent = true;
     }
@@ -307,9 +308,9 @@ void handleCommand(const String& raw) {
     bumpSeverity(Severity::High);
     if (!s.riskAlerted) {
       s.riskAlerted = true;
-      if (!recentlyAlerted(riskAlertSent, lastRiskAlertMs)) {
+      if (!recentlyAlerted(riskAlertSent, lastRiskAlertIp, lastRiskAlertMs)) {
         queueAlert("🔴 أمر خطير عبر Telnet من " + s.ip + "\nالأمر: " + clip(cmd, kMaxAlertCmd));
-        lastAlertIp = s.ip;
+        lastRiskAlertIp = s.ip;
         lastRiskAlertMs = millis();
         riskAlertSent = true;
       }
