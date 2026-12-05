@@ -1,0 +1,2 @@
+# arduino-cli uses this when --fqbn is omitted. huge_app: 3 MB app, no OTA; NVS stays at 0x9000.
+default_fqbn: esp32:esp32:esp32:PartitionScheme=huge_app
