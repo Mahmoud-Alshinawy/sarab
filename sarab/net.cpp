@@ -7,6 +7,10 @@
 #include "config.h"
 #include "events.h"
 #include "net.h"
+#include "setup.h"
+
+// Owner settings, loaded from Preferences in netSetup().
+static String wifiSsid, wifiPass, chatId, pairCode;
 
 // ---------- limits ----------
 static const size_t   TG_MAX_BYTES     = 4000;   // Telegram limit is 4096 chars
@@ -134,7 +138,7 @@ static bool sendTelegram(String text) {
   if (text.length() == 0) return false;
 
   JsonDocument doc;
-  doc["chat_id"] = TG_CHAT_ID;
+  doc["chat_id"] = chatId;
   doc["text"] = text;
   String body;
   serializeJson(doc, body);
@@ -270,8 +274,76 @@ static bool sendFailed(uint8_t& fails) {
   return false;
 }
 
+// ---------- Telegram pairing ----------
+static const uint32_t PAIR_POLL_MS = 3000;
+static uint32_t lastPairPoll = 0;
+static int64_t  updateOffset = 0;
+
+bool netPaired() { return chatId.length() > 0; }
+
+static String i64str(int64_t v) {
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%lld", (long long)v);
+  return String(buf);
+}
+
+// Polls getUpdates; pairs only with the chat that sends "/start <pair_code>".
+static void pairLoop() {
+  uint32_t now = millis();
+  if (now - lastPairPoll < PAIR_POLL_MS) return;
+  lastPairPoll = now;
+  if (pairCode.length() == 0) return;
+
+  String url = "https://api.telegram.org/bot" TG_TOKEN "/getUpdates?timeout=0&limit=20";
+  if (updateOffset) url += "&offset=" + i64str(updateOffset);
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setTimeout(TG_TIMEOUT_MS);
+  http.setConnectTimeout(TG_TIMEOUT_MS);
+  http.useHTTP10(true);
+  if (!http.begin(client, url)) return;
+  int code = http.GET();
+
+  String found;
+  if (code == 200) {
+    JsonDocument filter;
+    filter["result"][0]["update_id"] = true;      // needed to advance the offset
+    filter["result"][0]["message"]["chat"]["id"] = true;
+    filter["result"][0]["message"]["text"] = true;
+    JsonDocument resp;
+    DeserializationError err = deserializeJson(resp, http.getStream(),
+                                               DeserializationOption::Filter(filter));
+    if (err) {
+      logEvent(String("pair: json error ") + err.c_str());
+    } else {
+      const String want = "/start " + pairCode;
+      for (JsonObjectConst u : resp["result"].as<JsonArrayConst>()) {
+        int64_t id = u["update_id"] | (int64_t)0;
+        if (id >= updateOffset) updateOffset = id + 1;
+        String text = u["message"]["text"] | "";
+        text.trim();
+        if (found.length() == 0 && text == want)
+          found = i64str(u["message"]["chat"]["id"] | (int64_t)0);
+      }
+    }
+  } else {
+    logEvent("pair: getUpdates HTTP " + String(code));
+  }
+  http.end();
+
+  if (found.length() && found != "0") {
+    chatId = found;
+    settingPut("chat_id", chatId);
+    logEvent("pair: linked to Telegram chat " + chatId);
+    queueAlert("🛡️ سراب يحميك الآن — الكاميرا الوهمية تعمل على IP: " + WiFi.localIP().toString());
+  }
+}
+
 static void processOneJob() {
   if (WiFi.status() != WL_CONNECTED) return;
+  if (!netPaired()) { pairLoop(); return; }       // jobs stay queued until linked
   if ((int32_t)(millis() - nextTryMs) < 0) return;  // backing off
 
   if (!alerts.empty()) {                          // alerts first, always
@@ -322,11 +394,17 @@ static uint32_t lastHeap = 0;
 static bool bootAlertSent = false;
 
 void netSetup() {
+  wifiSsid = settingGet("ssid");
+  wifiPass = settingGet("pass");
+  chatId   = settingGet("chat_id");
+  pairCode = settingGet("pair_code");
+
+  WiFi.persistent(false);                         // credentials live in our Preferences
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(CAM_HOSTNAME);                 // must precede begin()
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
   lastWifiTry = millis();
-  logEvent("wifi: connecting to " WIFI_SSID);
+  logEvent("wifi: connecting to " + wifiSsid + (netPaired() ? "" : " (Telegram not linked yet)"));
 }
 
 void netLoop() {
@@ -338,13 +416,14 @@ void netLoop() {
       logEvent("wifi: reconnecting");
       WiFi.disconnect();
       WiFi.setHostname(CAM_HOSTNAME);
-      WiFi.begin(WIFI_SSID, WIFI_PASS);
+      WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
     }
   } else if (!bootAlertSent) {
     bootAlertSent = true;
     String ip = WiFi.localIP().toString();
     logEvent("wifi: connected, IP " + ip);
-    queueAlert("🛡️ سراب يعمل الآن ومتنكر ككاميرا — IP: " + ip);
+    // Unpaired boards announce themselves via the pairing message instead.
+    if (netPaired()) queueAlert("🛡️ سراب يعمل الآن ومتنكر ككاميرا — IP: " + ip);
   }
 
   if (now - lastHeap >= HEAP_PRINT_MS) {
