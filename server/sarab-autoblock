@@ -22,7 +22,7 @@ set -euo pipefail
 
 CHAIN=SARAB_AUTOBLOCK
 TRAP_PORT=23
-TIMEOUT=86400
+TIMEOUT=604800   # 7 days
 CONF=/etc/sarab/autoblock.conf
 STATE_DIR=/var/lib/sarab-autoblock
 
@@ -99,16 +99,39 @@ load_allowlist() {
   done < "$ALLOWLIST"
 }
 
+# A set made by an older install may have a different default timeout (e.g. 24 h).
+# "ipset create -exist" refuses a set whose options differ, so rebuild it with the
+# new timeout: copy the entries (keeping their remaining time) into a temp set and
+# swap it in. The swap is atomic and the iptables rules keep pointing at $BLOCK.
+migrate_block_set() {
+  local cur tmp=${BLOCK}_tmp
+  if (( DRY_RUN )); then
+    echo "+ (if $BLOCK exists with a timeout other than $TIMEOUT: copy its entries into $tmp with timeout $TIMEOUT, ipset swap $tmp $BLOCK, ipset destroy $tmp)"
+    return 0
+  fi
+  ipset list -n "$BLOCK" >/dev/null 2>&1 || return 0
+  cur=$(ipset list -t "$BLOCK" | sed -n 's/^Header:.* timeout \([0-9]*\).*/\1/p')
+  [[ $cur == "$TIMEOUT" ]] && return 0
+  echo "sarab-autoblock: changing $BLOCK default timeout ${cur:-none} -> $TIMEOUT (entries kept)"
+  ipset destroy "$tmp" 2>/dev/null || true
+  ipset create "$tmp" hash:ip family "$FAMILY" timeout "$TIMEOUT"
+  ipset save "$BLOCK" | sed -n "s/^add $BLOCK /add $tmp /p" | ipset restore -exist
+  ipset swap "$tmp" "$BLOCK"
+  ipset destroy "$tmp"
+}
+
 apply_family() {
   fam_vars "$1"
+  migrate_block_set
   run ipset create "$BLOCK" hash:ip family "$FAMILY" timeout "$TIMEOUT" -exist
   run ipset create "$ALLOW" hash:net family "$FAMILY" -exist
   if [[ -r $STATE_DIR/$BLOCK.save ]]; then
-    # blocks saved at last shutdown (remaining timeouts are kept)
+    # blocks saved at last shutdown (remaining timeouts are kept). Only the "add"
+    # lines are used, so an older save made with another timeout still loads.
     if (( DRY_RUN )); then
-      echo "+ ipset restore -exist < $STATE_DIR/$BLOCK.save"
+      echo "+ grep '^add ' $STATE_DIR/$BLOCK.save | ipset restore -exist"
     else
-      ipset restore -exist < "$STATE_DIR/$BLOCK.save" || echo "warning: could not restore saved $BLOCK entries" >&2
+      grep '^add ' "$STATE_DIR/$BLOCK.save" | ipset restore -exist || echo "warning: could not restore saved $BLOCK entries" >&2
     fi
   fi
   load_allowlist

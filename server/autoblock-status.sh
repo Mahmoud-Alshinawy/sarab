@@ -23,10 +23,10 @@ show_set() {
   echo "$label blocked IPs: ${count:-0}"
   if [[ ${count:-0} -gt 0 ]]; then
     echo "  Most recent (newest first, max 20):"
-    # Every block starts at 24 h, so most time left = most recent hit.
+    # Every block starts at 7 days, so most time left = most recent hit.
     ipset list "$set" | awk '/^Members:/{m=1; next} m && NF>=3 && $2=="timeout"{print $3, $1}' \
       | sort -rn | head -n 20 \
-      | awk '{printf "    %-40s %2dh %02dm left\n", $2, int($1/3600), int(($1%3600)/60)}'
+      | awk '{printf "    %-40s %dd %02dh %02dm left\n", $2, int($1/86400), int(($1%86400)/3600), int(($1%3600)/60)}'
   fi
 }
 

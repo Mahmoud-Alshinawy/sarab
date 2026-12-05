@@ -3,7 +3,7 @@
 # Sarab autoblock ("tripwire") installer for the AWS server.
 #
 # What it does: any IP that touches TCP port 23 (the honeypot) on the server's
-# PUBLIC interface is blocked from every OTHER port for 24 hours (the timer
+# PUBLIC interface is blocked from every OTHER port for 7 days (the timer
 # restarts on each new hit). Port 23 stays open to it, so the honeypot keeps
 # recording the bot. Tailscale (tailscale0), loopback and already-open
 # connections are never touched. Blocks survive a reboot.
@@ -22,7 +22,7 @@
 # Force IPv6 off:          sudo AUTOBLOCK_IPV6=no ./install-autoblock.sh
 #
 # WARNING: running "telnet <server public IP>" from your own network blocks your
-# own public IP from SSH for 24 h, unless it is in allowlist.txt. (SSH over
+# own public IP from SSH for 7 days, unless it is in allowlist.txt. (SSH over
 # Tailscale keeps working either way.)
 # =============================================================================
 set -euo pipefail
@@ -138,7 +138,7 @@ Check it:  sudo $DIR/autoblock-status.sh
 
 !!! WARNING !!!
 Testing with "telnet <this server's public IP>" from your own network will
-block YOUR public IP from SSH and every other port for 24 hours, unless that IP
+block YOUR public IP from SSH and every other port for 7 days, unless that IP
 is in $DIR/allowlist.txt (then re-run this installer). Your current SSH session
 stays up. SSH over Tailscale (100.x address) is never blocked.
 EOF
