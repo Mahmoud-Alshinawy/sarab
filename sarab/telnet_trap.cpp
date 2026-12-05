@@ -13,6 +13,7 @@ constexpr uint16_t kPort = 23;
 constexpr uint32_t kIdleMs = 120000;
 constexpr uint16_t kMaxCommands = 80;
 constexpr size_t kMaxLine = 300;
+constexpr size_t kMaxReadPerLoop = 512;
 constexpr size_t kMaxReport = 3000;
 constexpr uint32_t kConnectCooldownMs = 300000;
 constexpr uint32_t kRepeatAlertMs = 300000;
@@ -203,7 +204,7 @@ void startSession(WiFiClient& c) {
   s.out = "";
 
   logEvent("[telnet] connect from " + s.ip);
-  if (cooldownOK(s.ip, kConnectCooldownMs)) {
+  if (cooldownOK("tn:" + s.ip, kConnectCooldownMs)) {  // own key: don't share the web trap's slot
     queueAlert("🟡 اتصال Telnet بالكاميرا الوهمية من " + s.ip);
   }
 
@@ -213,6 +214,10 @@ void startSession(WiFiClient& c) {
 }
 
 void handleLogin(const String& line) {
+  if (!trimmed(line).length()) {  // bare Enter: ask again, like real login
+    s.out += kLoginPrompt;
+    return;
+  }
   s.user = line;
   s.phase = Phase::Password;
   s.out += kPasswordPrompt;
@@ -386,10 +391,13 @@ void telnetLoop() {
   }
   if (!s.open) return;
 
+  // Bounded read: a client that streams forever must not starve the rest of loop().
   uint8_t buf[64];
-  while (!s.ending && s.client.available()) {
-    int n = s.client.read(buf, sizeof(buf));
+  size_t budget = kMaxReadPerLoop;
+  while (!s.ending && budget > 0 && s.client.available()) {
+    int n = s.client.read(buf, budget < sizeof(buf) ? budget : sizeof(buf));
     if (n <= 0) break;
+    budget -= n;
     s.lastInputMs = millis();
     for (int i = 0; i < n && !s.ending; i++) {
       bool wasData = s.tn == Tn::Data && buf[i] != IAC;
